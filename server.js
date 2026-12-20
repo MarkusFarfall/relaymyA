@@ -20,7 +20,20 @@ const FORWARDED_SUB_HEADERS = [
   "profile-update-interval",
   "subscription-userinfo",
   "support-url",
+  "profile-web-page-url",
+  "announce",
   "content-disposition",
+  "x-hwid-active",
+  "x-hwid-limit",
+  "x-hwid-max-devices-reached",
+];
+
+const FORWARDED_REQ_HEADERS = [
+  "x-hwid",
+  "x-device-model",
+  "x-device-os",
+  "x-ver-os",
+  "x-device-locale",
 ];
 
 function normalizeHost(raw) {
@@ -34,17 +47,29 @@ function sendText(res, code, text) {
 }
 
 function proxySubscription(req, res, pathname) {
+  const clientIp = (req.headers["x-forwarded-for"] || req.socket.remoteAddress || "").split(",")[0].trim();
+  const outReqHeaders = {
+    Host: UPSTREAM_HOST,
+    "User-Agent": req.headers["user-agent"] || "relaymyA/1.2",
+    Accept: "*/*",
+    "X-Via-Relay": "1",
+  };
+  if (clientIp) {
+    outReqHeaders["X-Forwarded-For"] = clientIp;
+    outReqHeaders["X-Real-IP"] = clientIp;
+  }
+  for (const h of FORWARDED_REQ_HEADERS) {
+    if (req.headers[h] !== undefined) {
+      outReqHeaders[h] = req.headers[h];
+    }
+  }
   const opts = {
     hostname: UPSTREAM_HOST,
     port: UPSTREAM_PORT,
     path: pathname,
     method: "GET",
     timeout: 15000,
-    headers: {
-      Host: UPSTREAM_HOST,
-      "User-Agent": req.headers["user-agent"] || "relaymyA/1.1",
-      Accept: "*/*",
-    },
+    headers: outReqHeaders,
   };
 
   const upstreamReq = https.request(opts, (upstreamRes) => {

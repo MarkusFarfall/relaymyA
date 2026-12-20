@@ -1,18 +1,94 @@
-
 "use strict";
 
 const http = require("http");
+const https = require("https");
 const net = require("net");
+const tls = require("tls");
 const { WebSocketServer } = require("ws");
 
 const PORT = parseInt(process.env.PORT || "8080", 10);
 const TOKEN = (process.env.RELAY_TOKEN || "").trim();
+const UPSTREAM_HOST = normalizeHost(process.env.UPSTREAM_HOST || "");
+const UPSTREAM_PORT = parseInt(process.env.UPSTREAM_PORT || "443", 10);
+
+const SUB_PATH_RE = /^\/sub\/([A-Za-z0-9_-]{8,128})$/;
+const WS_PATH_RE = /^\/ws\/[A-Za-z0-9/_-]{8,128}$/;
+
+const FORWARDED_SUB_HEADERS = [
+  "content-type",
+  "profile-title",
+  "profile-update-interval",
+  "subscription-userinfo",
+  "support-url",
+  "content-disposition",
+];
+
+function normalizeHost(raw) {
+  const s = raw.trim().replace(/^https?:\/\//i, "").replace(/\/.*$/, "").replace(/:\d+$/, "");
+  return /^[A-Za-z0-9.-]+$/.test(s) ? s : "";
+}
+
+function sendText(res, code, text) {
+  res.writeHead(code, { "Content-Type": "text/plain; charset=utf-8" });
+  res.end(text);
+}
+
+function proxySubscription(req, res, pathname) {
+  const opts = {
+    hostname: UPSTREAM_HOST,
+    port: UPSTREAM_PORT,
+    path: pathname,
+    method: "GET",
+    timeout: 15000,
+    headers: {
+      Host: UPSTREAM_HOST,
+      "User-Agent": req.headers["user-agent"] || "relaymyA/1.1",
+      Accept: "*/*",
+    },
+  };
+
+  const upstreamReq = https.request(opts, (upstreamRes) => {
+    const outHeaders = { "Cache-Control": "no-store" };
+    for (const h of FORWARDED_SUB_HEADERS) {
+      if (upstreamRes.headers[h] !== undefined) {
+        outHeaders[h] = upstreamRes.headers[h];
+      }
+    }
+    res.writeHead(upstreamRes.statusCode || 502, outHeaders);
+    upstreamRes.pipe(res);
+  });
+
+  upstreamReq.on("timeout", () => {
+    upstreamReq.destroy(new Error("upstream timeout"));
+  });
+
+  upstreamReq.on("error", () => {
+    if (!res.headersSent) {
+      sendText(res, 502, "Bad Gateway");
+    } else {
+      res.end();
+    }
+  });
+
+  upstreamReq.end();
+}
 
 const server = http.createServer((req, res) => {
-  // Простой ответ для проверки: открой адрес сервиса в браузере —
-  // увидишь "relay up". Это же Render использует как проверку жизни.
-  res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
-  res.end("relay up");
+  let url;
+  try {
+    url = new URL(req.url, "http://relay.local");
+  } catch (_) {
+    sendText(res, 400, "Bad Request");
+    return;
+  }
+
+  if (UPSTREAM_HOST && (req.method === "GET" || req.method === "HEAD") && SUB_PATH_RE.test(url.pathname)) {
+    proxySubscription(req, res, url.pathname);
+    return;
+  }
+
+  // Health check / default response
+  sendText(res, 200, "relay up");
 });
 
 const wss = new WebSocketServer({ noServer: true, maxPayload: 4 * 1024 * 1024 });
@@ -26,6 +102,13 @@ server.on("upgrade", (req, socket, head) => {
     return;
   }
 
+  // Encrypted TLS WebSocket passthrough to UPSTREAM_HOST (/ws/<secret>)
+  if (UPSTREAM_HOST && WS_PATH_RE.test(url.pathname)) {
+    proxyTlsWebSocket(req, socket, head, url.pathname + url.search);
+    return;
+  }
+
+  // Legacy WebSocket-to-TCP relay (/connect?target=host:port)
   if (url.pathname !== "/connect") {
     reject(socket, 404, "Not Found");
     return;
@@ -60,16 +143,68 @@ function reject(socket, code, text) {
   socket.destroy();
 }
 
+function proxyTlsWebSocket(req, socket, head, targetPath) {
+  socket.setNoDelay(true);
+  const upstream = tls.connect({
+    host: UPSTREAM_HOST,
+    port: UPSTREAM_PORT,
+    servername: UPSTREAM_HOST,
+    ALPNProtocols: ["http/1.1"],
+    timeout: 15000,
+  });
+  upstream.setNoDelay(true);
+
+  let connected = false;
+  const cleanup = () => {
+    if (!upstream.destroyed) upstream.destroy();
+    if (!socket.destroyed) socket.destroy();
+  };
+
+  upstream.on("secureConnect", () => {
+    connected = true;
+    upstream.setTimeout(0);
+    const lines = [
+      `GET ${targetPath} HTTP/1.1`,
+      `Host: ${UPSTREAM_HOST}`,
+      "Connection: Upgrade",
+      "Upgrade: websocket",
+    ];
+    for (const h of [
+      "sec-websocket-key",
+      "sec-websocket-version",
+      "sec-websocket-protocol",
+      "sec-websocket-extensions",
+      "user-agent",
+    ]) {
+      if (req.headers[h]) lines.push(`${h}: ${req.headers[h]}`);
+    }
+    lines.push("", "");
+    upstream.write(lines.join("\r\n"));
+    if (head && head.length > 0) upstream.write(head);
+    upstream.pipe(socket);
+    socket.pipe(upstream);
+  });
+
+  upstream.on("timeout", () => {
+    if (!connected) reject(socket, 504, "Gateway Timeout");
+    cleanup();
+  });
+
+  upstream.on("error", () => {
+    if (!connected) reject(socket, 502, "Bad Gateway");
+    cleanup();
+  });
+
+  socket.on("error", cleanup);
+  socket.on("close", cleanup);
+  upstream.on("close", cleanup);
+}
+
 function handleConn(ws, host, port) {
   const tcp = net.connect({ host, port });
   tcp.setNoDelay(true);
 
-  tcp.on("connect", () => {
-    // соединение с целевым сервером установлено — теперь гоняем байты
-  });
-
   ws.on("message", (data) => {
-    // бинарные кадры приходят как Buffer — пишем их в TCP как есть
     if (!tcp.destroyed) tcp.write(data);
   });
 
@@ -94,5 +229,10 @@ function handleConn(ws, host, port) {
 }
 
 server.listen(PORT, "0.0.0.0", () => {
-  console.log("relay listening on port " + PORT + (TOKEN ? " (token on)" : " (no token)"));
+  console.log(
+    "relay listening on port " +
+      PORT +
+      (TOKEN ? " (token on)" : " (no token)") +
+      (UPSTREAM_HOST ? " (upstream enabled)" : " (upstream off)")
+  );
 });

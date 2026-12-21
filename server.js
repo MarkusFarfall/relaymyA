@@ -11,8 +11,9 @@ const TOKEN = (process.env.RELAY_TOKEN || "").trim();
 const UPSTREAM_HOST = normalizeHost(process.env.UPSTREAM_HOST || "");
 const UPSTREAM_PORT = parseInt(process.env.UPSTREAM_PORT || "443", 10);
 
-const SUB_PATH_RE = /^\/sub\/([A-Za-z0-9_-]{8,128})$/;
+const SUB_PATH_RE = /^\/sub\/([A-Za-z0-9_-]{8,128})(\/(?:routing|routing-ads|routing-games|routing-games-ads|routing-whitelist|routing-whitelist-ads)\.json|\/routing-pref)?$/;
 const WS_PATH_RE = /^\/ws\/[A-Za-z0-9/_-]{8,128}$/;
+const MAX_PREF_BODY_BYTES = 4096;
 
 const FORWARDED_SUB_HEADERS = [
   "content-type",
@@ -26,6 +27,19 @@ const FORWARDED_SUB_HEADERS = [
   "x-hwid-active",
   "x-hwid-limit",
   "x-hwid-max-devices-reached",
+  "autorouting",
+  "routing",
+  "routing-enable",
+  "routing-update-interval",
+  "subscription-ping-onopen-enabled",
+  "subscriptions-sort-type",
+  "ping-type",
+  "check-url-via-proxy",
+  "access-control-allow-origin",
+  "access-control-allow-methods",
+  "access-control-allow-headers",
+  "access-control-max-age",
+  "vary",
 ];
 
 const FORWARDED_REQ_HEADERS = [
@@ -34,6 +48,9 @@ const FORWARDED_REQ_HEADERS = [
   "x-device-os",
   "x-ver-os",
   "x-device-locale",
+  "x-live-poll",
+  "origin",
+  "content-type",
 ];
 
 function normalizeHost(raw) {
@@ -46,12 +63,30 @@ function sendText(res, code, text) {
   res.end(text);
 }
 
-function proxySubscription(req, res, pathname) {
+function readLimitedBody(req, limitBytes) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let total = 0;
+    req.on("data", (chunk) => {
+      total += chunk.length;
+      if (total > limitBytes) {
+        reject(Object.assign(new Error("Payload Too Large"), { statusCode: 413 }));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("end", () => resolve(Buffer.concat(chunks)));
+    req.on("error", reject);
+  });
+}
+
+async function proxySubscription(req, res, targetPath, isJsonProfile) {
   const clientIp = (req.headers["x-forwarded-for"] || req.socket.remoteAddress || "").split(",")[0].trim();
   const outReqHeaders = {
     Host: UPSTREAM_HOST,
-    "User-Agent": req.headers["user-agent"] || "relaymyA/1.2",
-    Accept: "*/*",
+    "User-Agent": req.headers["user-agent"] || "relaymyA/1.3",
+    Accept: req.headers["accept"] || "*/*",
     "X-Via-Relay": "1",
   };
   if (clientIp) {
@@ -63,23 +98,44 @@ function proxySubscription(req, res, pathname) {
       outReqHeaders[h] = req.headers[h];
     }
   }
+
+  let bodyBuf = null;
+  if (req.method === "POST") {
+    try {
+      bodyBuf = await readLimitedBody(req, MAX_PREF_BODY_BYTES);
+      outReqHeaders["Content-Length"] = String(bodyBuf.length);
+    } catch (err) {
+      sendText(res, err.statusCode || 400, err.statusCode === 413 ? "Payload Too Large" : "Bad Request");
+      return;
+    }
+  }
+
   const opts = {
     hostname: UPSTREAM_HOST,
     port: UPSTREAM_PORT,
-    path: pathname,
-    method: "GET",
+    path: targetPath,
+    method: req.method,
     timeout: 15000,
     headers: outReqHeaders,
   };
 
   const upstreamReq = https.request(opts, (upstreamRes) => {
-    const outHeaders = { "Cache-Control": "no-store" };
+    const outHeaders = {
+      "Cache-Control": isJsonProfile && upstreamRes.headers["cache-control"]
+        ? upstreamRes.headers["cache-control"]
+        : "no-store",
+    };
     for (const h of FORWARDED_SUB_HEADERS) {
       if (upstreamRes.headers[h] !== undefined) {
         outHeaders[h] = upstreamRes.headers[h];
       }
     }
     res.writeHead(upstreamRes.statusCode || 502, outHeaders);
+    if (req.method === "HEAD") {
+      upstreamRes.resume();
+      res.end();
+      return;
+    }
     upstreamRes.pipe(res);
   });
 
@@ -95,6 +151,9 @@ function proxySubscription(req, res, pathname) {
     }
   });
 
+  if (bodyBuf && bodyBuf.length > 0) {
+    upstreamReq.write(bodyBuf);
+  }
   upstreamReq.end();
 }
 
@@ -107,8 +166,19 @@ const server = http.createServer((req, res) => {
     return;
   }
 
-  if (UPSTREAM_HOST && (req.method === "GET" || req.method === "HEAD") && SUB_PATH_RE.test(url.pathname)) {
-    proxySubscription(req, res, url.pathname);
+  const match = UPSTREAM_HOST ? SUB_PATH_RE.exec(url.pathname) : null;
+  if (match) {
+    const suffix = match[2] || "";
+    const isPref = suffix === "/routing-pref";
+    const isJsonProfile = suffix.endsWith(".json");
+    const allowed = isPref
+      ? req.method === "GET" || req.method === "POST" || req.method === "OPTIONS"
+      : req.method === "GET" || req.method === "HEAD";
+    if (!allowed) {
+      sendText(res, 405, "Method Not Allowed");
+      return;
+    }
+    proxySubscription(req, res, url.pathname + url.search, isJsonProfile);
     return;
   }
 
